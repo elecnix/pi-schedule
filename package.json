@@ -1,0 +1,46 @@
+{
+  "name": "pi-schedule",
+  "version": "0.1.0",
+  "description": "A clock for a pi session: schedule a notification for later, and have an idle session wake to it.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "schedule",
+    "reminder",
+    "timer"
+  ],
+  "author": "Nicolas Bailon <nicolas@elecnix.dev>",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/elecnix/pi-schedule.git"
+  },
+  "homepage": "https://github.com/elecnix/pi-schedule#readme",
+  "bugs": {
+    "url": "https://github.com/elecnix/pi-schedule/issues"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.6.1",
+    "@types/node": "^25.6.0",
+    "typescript": "^6.0.2"
+  }
+}

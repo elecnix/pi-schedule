@@ -101,6 +101,58 @@ describe("FileStore", () => {
 		assert.deepEqual(store.read(), file);
 	});
 
+	it("keeps the owner a four-key rewrite would drop", () => {
+		// An older version rebuilt every job from {id, dueAt, text, fired} and
+		// wrote it back, so the owner vanished from jobs it had never armed.
+		const { file, store } = tempStore();
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				version: 1,
+				jobs: [
+					{
+						id: "aaaa1111",
+						dueAt: 1_800_000_000_000,
+						text: "owned by a session",
+						fired: false,
+						owner: "session-a",
+					},
+				],
+			}),
+		);
+		store.write({
+			version: 1,
+			jobs: [
+				{ id: "aaaa1111", dueAt: 1_800_000_000_000, text: "owned by a session", fired: false },
+			],
+		});
+		assert.equal(store.read().jobs[0].owner, "session-a");
+	});
+
+	it("keeps a job field this version does not know about", () => {
+		// A later version may add a field. This one must carry it through a
+		// rewrite rather than dropping what it does not understand.
+		const { file, store } = tempStore();
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				version: 1,
+				jobs: [
+					{
+						id: "eeee5555",
+						dueAt: 1_800_000_000_000,
+						text: "a future field",
+						fired: false,
+						repeat: "daily",
+					},
+				],
+			}),
+		);
+		store.write(store.read());
+		const written = JSON.parse(fs.readFileSync(file, "utf8"));
+		assert.equal(written.jobs[0].repeat, "daily");
+	});
+
 	it("drops an owner that is not a string", () => {
 		const { file, store } = tempStore();
 		fs.writeFileSync(

@@ -16,7 +16,7 @@ import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-ag
 import { Type } from "typebox";
 import type { Static } from "typebox";
 
-import { formatLocal, formatRelative } from "./format.ts";
+import { formatLocal, formatRelative, oneLine } from "./format.ts";
 import { parseWhen } from "./parse-when.ts";
 import {
 	type Clock,
@@ -25,9 +25,12 @@ import {
 	systemClock,
 } from "./scheduler.ts";
 import {
-	DEFAULT_STORE_PATH,
 	FileStore,
+	LEGACY_STORE_PATH,
 	type Job,
+	type ScheduleStore,
+	SessionStore,
+	STORE_DIR,
 } from "./store.ts";
 
 export const CUSTOM_TYPE = "schedule-notification";
@@ -63,8 +66,15 @@ const ScheduleRemoveParams = Type.Object({
 export interface ApplyOptions {
 	storePath?: string;
 	store?: FileStore;
+	/** Where a session's own store files live. Defaults to STORE_DIR. */
+	storeDir?: string;
+	/** The shared file older versions wrote. Read once, never written.
+	 *  Defaults to LEGACY_STORE_PATH, and is unused with an explicit store. */
+	legacyStorePath?: string;
+	legacyStore?: ScheduleStore;
 	clock?: Clock;
 	armMs?: number;
+	log?: (line: string) => void;
 }
 
 export default function register(pi: ExtensionAPI): void {
@@ -75,17 +85,32 @@ export function applySchedule(
 	pi: ExtensionAPI,
 	options: ApplyOptions = {},
 ): Scheduler {
-	const store =
-		options.store ??
-		new FileStore(
-			options.storePath ??
-				process.env.PI_SCHEDULE_STORE ??
-				DEFAULT_STORE_PATH,
-		);
-	const clock = options.clock ?? systemClock;
-
 	/** The session this process carries, known once pi starts the session. */
 	let sessionId: string | undefined;
+
+	// An explicit path or a PI_SCHEDULE_STORE names one file on purpose. With
+	// neither, each session gets a store of its own: a pi process started
+	// before ownership shipped reads only the legacy file, so it can no longer
+	// see, deliver, or rewrite the clock of a session it does not belong to.
+	const fixedPath = options.storePath ?? process.env.PI_SCHEDULE_STORE;
+	const explicit: ScheduleStore | undefined =
+		options.store ??
+		(fixedPath !== undefined ? new FileStore(fixedPath) : undefined);
+	const store: ScheduleStore =
+		explicit ??
+		new SessionStore(options.storeDir ?? STORE_DIR, () => sessionId);
+
+	// The legacy file is read at session start so a job armed there is not lost,
+	// and never written. An explicit store replaces it rather than sitting
+	// beside it.
+	const legacyStore: ScheduleStore | undefined =
+		options.legacyStore ??
+		(explicit === undefined
+			? new FileStore(options.legacyStorePath ?? LEGACY_STORE_PATH)
+			: undefined);
+
+	const clock = options.clock ?? systemClock;
+
 	/** How a missed job is handed to pi, which depends on that session's mode. */
 	let missedDelivery: typeof DELIVER_STEER | typeof DELIVER_NEXT_TURN =
 		DELIVER_STEER;
@@ -131,10 +156,12 @@ export function applySchedule(
 
 	const scheduler = new Scheduler({
 		store,
+		legacyStore,
 		clock,
 		notifier,
 		armMs: options.armMs,
 		owner: () => sessionId,
+		log: options.log,
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -265,12 +292,14 @@ function renderList(jobs: Job[], now: number): string {
 	return `${jobs.length} scheduled (${pending} pending):\n${lines.join("\n")}`;
 }
 
-function oneLine(text: string): string {
-	return text.replace(/\s+/g, " ").trim();
-}
-
 export type { Job } from "./store.ts";
 export { formatDuration, formatLocal, formatRelative } from "./format.ts";
 export { parseWhen } from "./parse-when.ts";
 export { Scheduler } from "./scheduler.ts";
-export { FileStore, DEFAULT_STORE_PATH } from "./store.ts";
+export {
+	FileStore,
+	LEGACY_STORE_PATH,
+	SessionStore,
+	sessionStorePath,
+	STORE_DIR,
+} from "./store.ts";

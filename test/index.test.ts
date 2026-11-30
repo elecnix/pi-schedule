@@ -78,8 +78,44 @@ function setup(storePath?: string) {
 	const file = storePath ?? path.join(dir, "schedules.json");
 	const clock = new FakeClock(START);
 	const fake = fakePi();
-	const scheduler = applySchedule(fake.pi, { storePath: file, clock });
-	return { ...fake, clock, file, scheduler, dir };
+	const logs: string[] = [];
+	const scheduler = applySchedule(fake.pi, {
+		storePath: file,
+		clock,
+		log: (line) => logs.push(line),
+	});
+	return { ...fake, clock, file, scheduler, logs, dir };
+}
+
+/** The default wiring: no store path, so the store follows the session. */
+function setupDefault(root: string) {
+	const clock = new FakeClock(START);
+	const fake = fakePi();
+	const logs: string[] = [];
+	const storeDir = path.join(root, "schedules");
+	const legacyStorePath = path.join(root, "schedules.json");
+	const scheduler = applySchedule(fake.pi, {
+		storeDir,
+		legacyStorePath,
+		clock,
+		log: (line) => logs.push(line),
+	});
+	return { ...fake, clock, storeDir, legacyStorePath, scheduler, logs };
+}
+
+interface AddTool {
+	execute(
+		id: string,
+		params: { text: string; when: string },
+	): Promise<{ content: Array<{ text: string }> }>;
+}
+
+interface ListTool {
+	execute(): Promise<{ content: Array<{ text: string }> }>;
+}
+
+function readJobs(file: string) {
+	return JSON.parse(fs.readFileSync(file, "utf8")).jobs;
 }
 
 function job(
@@ -257,5 +293,115 @@ describe("extension wiring", () => {
 		await s.emit("session_start");
 		assert.equal(s.sent.length, 1);
 		assert.match(String(s.sent[0].message.content), /cannot read the schedule store/);
+	});
+});
+
+describe("extension wiring: the default store follows the session", () => {
+	it("keeps one store file per session, so no session sees another's jobs", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-default-"));
+
+		const a = setupDefault(root);
+		await a.emit("session_start", sessionContext("tui", "session-a"));
+		await (a.tools.get("schedule_add") as AddTool).execute("c1", {
+			text: "A's job",
+			when: "in 5m",
+		});
+
+		const b = setupDefault(root);
+		await b.emit("session_start", sessionContext("tui", "session-b"));
+		assert.match(
+			(await (b.tools.get("schedule_list") as ListTool).execute()).content[0].text,
+			/No scheduled notifications/,
+		);
+
+		assert.deepEqual(
+			readJobs(path.join(a.storeDir, "session-a.json")).map(
+				(job: { owner?: string }) => job.owner,
+			),
+			["session-a"],
+		);
+		assert.equal(
+			fs.existsSync(path.join(a.storeDir, "session-b.json")),
+			false,
+			"a session that scheduled nothing leaves no store behind",
+		);
+	});
+
+	it("adopts a still-due legacy job, once across sessions, without writing the legacy file", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-default-"));
+		const legacy = `${JSON.stringify(
+			{
+				version: 1,
+				jobs: [
+					{
+						id: "8d3188b1",
+						dueAt: START + 10 * 60_000,
+						text: "check the hourly build",
+						fired: false,
+					},
+				],
+			},
+			null,
+			2,
+		)}\n`;
+		const s = setupDefault(root);
+		fs.writeFileSync(s.legacyStorePath, legacy);
+
+		await s.emit("session_start", sessionContext("tui", "session-m"));
+		const adopted = readJobs(path.join(s.storeDir, "session-m.json"));
+		assert.equal(adopted.length, 1);
+		assert.equal(adopted[0].id, "8d3188b1");
+		assert.equal(adopted[0].owner, "session-m");
+		assert.equal(s.logs.length, 1, "one line names the adopted job");
+		assert.match(s.logs[0], /8d3188b1/);
+		assert.equal(
+			fs.readFileSync(s.legacyStorePath, "utf8"),
+			legacy,
+			"the legacy store is read and never written",
+		);
+		assert.equal(
+			fs.existsSync(`${s.legacyStorePath}.lock`),
+			false,
+			"and never locked",
+		);
+
+		// A reload of the same session adopts nothing a second time.
+		await s.emit("session_shutdown");
+		await s.emit("session_start", sessionContext("tui", "session-m"));
+		assert.equal(readJobs(path.join(s.storeDir, "session-m.json")).length, 1);
+		assert.equal(s.logs.length, 1);
+
+		// Nor does another session starting in the same directory: the job was
+		// adopted once, and a second copy would deliver a second notification.
+		const other = setupDefault(root);
+		await other.emit("session_start", sessionContext("tui", "session-z"));
+		assert.deepEqual(other.logs, []);
+		assert.equal(
+			fs.existsSync(path.join(other.storeDir, "session-z.json")),
+			false,
+		);
+		assert.equal(fs.readFileSync(s.legacyStorePath, "utf8"), legacy);
+	});
+
+	it("does not re-run a legacy job that has already fired", async () => {
+		// The record the old process left: fired, with neither firedAt nor
+		// deliveredBy. Adopting it would deliver the notification twice.
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-default-"));
+		const s = setupDefault(root);
+		new FileStore(s.legacyStorePath).write({
+			version: 1,
+			jobs: [
+				{
+					id: "8d3188b1",
+					dueAt: START - 3_600_000,
+					text: "already delivered",
+					fired: true,
+				},
+			],
+		});
+
+		await s.emit("session_start", sessionContext("tui", "session-m"));
+		assert.deepEqual(s.sent, []);
+		assert.equal(fs.existsSync(path.join(s.storeDir, "session-m.json")), false);
 	});
 });

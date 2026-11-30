@@ -10,7 +10,7 @@ import * as path from "node:path";
 
 import { FakeClock } from "./fake-clock.ts";
 import { MAX_ARM_MS, Scheduler } from "../src/scheduler.ts";
-import { FileStore, type Job } from "../src/store.ts";
+import { FileStore, SessionStore, type Job } from "../src/store.ts";
 
 const START = new Date(2026, 10, 28, 20, 0, 0).getTime();
 
@@ -19,6 +19,7 @@ interface Harness {
 	store: FileStore;
 	fired: Job[];
 	missed: Job[][];
+	logs: string[];
 	scheduler: Scheduler;
 	dir: string;
 }
@@ -30,6 +31,7 @@ function harness(
 		deliver?: (job: Job) => void;
 		armMs?: number;
 		owner?: () => string | undefined;
+		legacyStore?: FileStore;
 	} = {},
 ): Harness {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-"));
@@ -37,11 +39,14 @@ function harness(
 	const clock = new FakeClock(options.start ?? START);
 	const fired: Job[] = [];
 	const missed: Job[][] = [];
+	const logs: string[] = [];
 	const scheduler = new Scheduler({
 		store,
 		clock,
 		armMs: options.armMs,
 		owner: options.owner,
+		legacyStore: options.legacyStore,
+		log: (line) => logs.push(line),
 		notifier: {
 			fire(job) {
 				if (options.deliver) {
@@ -56,7 +61,7 @@ function harness(
 			},
 		},
 	});
-	return { clock, store, fired, missed, scheduler, dir };
+	return { clock, store, fired, missed, logs, scheduler, dir };
 }
 
 describe("Scheduler: a job fires exactly once", () => {
@@ -427,6 +432,195 @@ describe("Scheduler: a job belongs to the session that scheduled it", () => {
 		assert.equal(job.owner, "session-a");
 		assert.equal(job.firedAt, START + 1_000);
 		assert.equal(job.deliveredBy, "session-a");
+	});
+});
+
+describe("Scheduler: a job armed in the legacy store", () => {
+	function legacyFile(
+		jobs: Array<Record<string, unknown>>,
+	): { legacy: FileStore; before: string } {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-legacy-"));
+		const legacy = new FileStore(path.join(dir, "schedules.json"));
+		const before = `${JSON.stringify({ version: 1, jobs }, null, 2)}\n`;
+		fs.writeFileSync(legacy.filePath, before);
+		return { legacy, before };
+	}
+
+	it("adopts a legacy job that is still due, exactly once, and names it", async () => {
+		const { legacy, before } = legacyFile([
+			{
+				id: "8d3188b1",
+				dueAt: START + 10 * 60_000,
+				text: "check the hourly build",
+				fired: false,
+			},
+		]);
+		const h = harness({ legacyStore: legacy, owner: () => "session-a" });
+
+		await h.scheduler.start();
+		const adopted = h.store.read().jobs;
+		assert.equal(adopted.length, 1, "the job moves into the session store");
+		assert.equal(adopted[0].id, "8d3188b1");
+		assert.equal(adopted[0].owner, "session-a");
+		assert.equal(adopted[0].dueAt, START + 10 * 60_000);
+		assert.equal(h.logs.length, 1, "the adoption is said once");
+		assert.match(h.logs[0], /8d3188b1/);
+		assert.equal(
+			fs.readFileSync(legacy.filePath, "utf8"),
+			before,
+			"the legacy store is never written",
+		);
+
+		// A second start over the same session store adopts nothing again.
+		h.scheduler.stop();
+		await h.scheduler.start();
+		assert.equal(h.store.read().jobs.length, 1);
+		assert.equal(h.logs.length, 1);
+	});
+
+	it("adopts a legacy job in one session, not in every session of the directory", async () => {
+		// Two sessions starting together would each copy the same unowned job
+		// into a store of its own, and both would deliver it.
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-legacy-"));
+		const legacy = new FileStore(path.join(dir, "schedules.json"));
+		legacy.write({
+			version: 1,
+			jobs: [
+				{
+					id: "8d3188b1",
+					dueAt: START + 10 * 60_000,
+					text: "one legacy job",
+					fired: false,
+				},
+			],
+		});
+		const storeDir = path.join(dir, "sessions");
+		const a = new Scheduler({
+			store: new SessionStore(storeDir, () => "session-a"),
+			legacyStore: legacy,
+			clock: new FakeClock(START),
+			owner: () => "session-a",
+			log: () => {},
+			notifier: {
+				fire: () => assert.fail("not due yet"),
+				missed: () => assert.fail("not due yet"),
+			},
+		});
+		await a.start();
+		assert.equal(
+			new SessionStore(storeDir, () => "session-a").read().jobs.length,
+			1,
+		);
+
+		const logs: string[] = [];
+		const b = new Scheduler({
+			store: new SessionStore(storeDir, () => "session-b"),
+			legacyStore: legacy,
+			clock: new FakeClock(START),
+			owner: () => "session-b",
+			log: (line) => logs.push(line),
+			notifier: {
+				fire: () => assert.fail("the job was already adopted"),
+				missed: () => assert.fail("the job was already adopted"),
+			},
+		});
+		await b.start();
+		assert.deepEqual(logs, [], "the second session adopts nothing, and says so");
+		assert.equal(
+			new SessionStore(storeDir, () => "session-b").read().jobs.length,
+			0,
+		);
+	});
+
+	it("does not re-run a legacy job that has already fired", async () => {
+		// The record left behind when an old process delivered the job: fired,
+		// with neither firedAt nor deliveredBy.
+		const { legacy } = legacyFile([
+			{
+				id: "8d3188b1",
+				dueAt: START - 3_600_000,
+				text: "already delivered",
+				fired: true,
+			},
+		]);
+		const h = harness({ legacyStore: legacy, owner: () => "session-a" });
+
+		await h.scheduler.start();
+		assert.deepEqual(h.fired, []);
+		assert.deepEqual(h.store.read().jobs, []);
+	});
+
+	it("leaves a legacy job that belongs to another session alone", async () => {
+		const { legacy } = legacyFile([
+			{
+				id: "cccc7777",
+				dueAt: START + 10 * 60_000,
+				text: "another session's job",
+				fired: false,
+				owner: "session-b",
+			},
+		]);
+		const h = harness({ legacyStore: legacy, owner: () => "session-a" });
+
+		await h.scheduler.start();
+		assert.deepEqual(h.store.read().jobs, []);
+	});
+
+	it("does not deliver a legacy job that is already past due", async () => {
+		// Past-due legacy jobs were armed by an old process, which still holds
+		// the only copy of the clock that can deliver them. Delivering one here
+		// would be the second delivery the defect produced.
+		const { legacy } = legacyFile([
+			{
+				id: "dddd8888",
+				dueAt: START - 60_000,
+				text: "armed long ago",
+				fired: false,
+			},
+		]);
+		const h = harness({ legacyStore: legacy, owner: () => "session-a" });
+
+		await h.scheduler.start();
+		assert.deepEqual(h.fired, []);
+		assert.deepEqual(h.store.read().jobs, []);
+	});
+});
+
+describe("Scheduler: another session's job in a shared store", () => {
+	it("refuses it, and says so once", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-shared-"));
+		const file = path.join(dir, "schedules.json");
+		new FileStore(file).write({
+			version: 1,
+			jobs: [
+				{
+					id: "ffff6666",
+					dueAt: START + 60_000,
+					text: "someone else's job",
+					fired: false,
+					owner: "session-a",
+				},
+			],
+		});
+		const logs: string[] = [];
+		const stranger = new Scheduler({
+			store: new FileStore(file),
+			clock: new FakeClock(START),
+			owner: () => "session-b",
+			log: (line) => logs.push(line),
+			notifier: {
+				fire: () => assert.fail("another session's job must not be delivered"),
+				missed: () => assert.fail("nor reported"),
+			},
+		});
+
+		await stranger.start();
+		assert.equal(logs.length, 1, "the refusal is said once");
+		assert.match(logs[0], /ffff6666/);
+
+		// A reload starts over the same store and says nothing new.
+		await stranger.start();
+		assert.equal(logs.length, 1);
 	});
 });
 

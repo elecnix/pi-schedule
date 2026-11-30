@@ -27,3 +27,8 @@ export function formatRelative(dueAt: number, now: number): string {
 	if (delta <= 0) return `due now`;
 	return `in ${formatDuration(delta)}`;
 }
+
+/** A job's text on one line: the form the list, a message and a log use. */
+export function oneLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}

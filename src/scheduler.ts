@@ -6,11 +6,12 @@
  */
 
 import {
-	FileStore,
 	FIRED_RETENTION_MS,
 	type Job,
 	newJobId,
+	type ScheduleStore,
 } from "./store.ts";
+import { oneLine } from "./format.ts";
 
 export interface Clock {
 	now(): number;
@@ -40,10 +41,18 @@ export interface Notifier {
 export const MAX_ARM_MS = 60_000;
 
 export interface SchedulerOptions {
-	store: FileStore;
+	/** The clock of this session: one file, its own. */
+	store: ScheduleStore;
 	clock: Clock;
 	notifier: Notifier;
 	armMs?: number;
+	/** The single file every session shared before the store was split. It is
+	 *  read at session start so a job armed there is not lost, and never
+	 *  written. */
+	legacyStore?: ScheduleStore;
+	/** Where a line about a job this session will not deliver, or a job it
+	 *  adopted, is said. One line each, once. */
+	log?: (line: string) => void;
 	/** The session these jobs belong to. Read on every operation because the
 	 *  session id is only known once pi has started the session. */
 	owner?: () => string | undefined;
@@ -59,14 +68,20 @@ export class Scheduler {
 	private armMs: number;
 	/** Jobs whose delivery threw in this process; a later start retries them. */
 	private readonly undeliverable = new Set<string>();
+	/** Jobs this session refused, said once so a shared store is not silent. */
+	private readonly refused = new Set<string>();
 	/** Serializes every operation, so a tick and a tool call never interleave. */
 	private chain: Promise<unknown> = Promise.resolve();
 
 	private readonly options: SchedulerOptions;
+	private readonly logLine: (line: string) => void;
 
 	constructor(options: SchedulerOptions) {
 		this.options = options;
 		this.armMs = options.armMs ?? MAX_ARM_MS;
+		this.logLine =
+			options.log ??
+			((line) => console.error(`[schedule] ${line}`));
 	}
 
 	/**
@@ -76,6 +91,7 @@ export class Scheduler {
 	start(): Promise<Job[]> {
 		return this.exclusive(async () => {
 			this.active = true;
+			await this.adoptLegacyJobs();
 			const missed = await this.options.store.withLock(() => {
 				const file = this.options.store.read();
 				const now = this.options.clock.now();
@@ -105,6 +121,72 @@ export class Scheduler {
 	stop(): void {
 		this.active = false;
 		this.clearTimer();
+	}
+
+	/**
+	 * A job armed before the store was split per session sits in the legacy
+	 * file: read here, never written. A job still due, unowned or owned by this
+	 * session, moves into this session's store under its own id, so a second
+	 * start adopts it once. A fired job stays where it is, because its
+	 * notification has already been delivered.
+	 *
+	 * A past-due legacy job is left alone too. An older process still holds the
+	 * clock that armed it and is the only one that can deliver it; delivering it
+	 * here as well is the duplicate this change exists to stop.
+	 */
+	private async adoptLegacyJobs(): Promise<void> {
+		const legacy = this.options.legacyStore;
+		if (legacy === undefined) return;
+		const owner = this.ownerId();
+		const now = this.options.clock.now();
+		let candidates: Job[];
+		try {
+			candidates = legacy.read().jobs.filter(
+				(job) =>
+					!job.fired &&
+					job.dueAt > now &&
+					(job.owner === undefined || job.owner === owner),
+			);
+		} catch (err) {
+			this.logLine(
+				`cannot read the legacy store at ${legacy.filePath}: ${message(err)}; leaving it alone.`,
+			);
+			return;
+		}
+		if (candidates.length === 0) return;
+		const store = this.options.store;
+		const adopt = (): Promise<Job[]> =>
+			store.withLock(() => {
+				const file = store.read();
+				const present = new Set(file.jobs.map((job) => job.id));
+				// A job another session's store already holds was adopted there, and
+				// adopting it here as well would deliver it twice.
+				const heldElsewhere = store.heldJobIds?.();
+				const moved = candidates.filter(
+					(job) =>
+						!present.has(job.id) && !(heldElsewhere?.has(job.id) ?? false),
+				);
+				if (moved.length === 0) return [];
+				for (const job of moved) {
+					const copy: Job = { ...job };
+					if (copy.owner === undefined && owner !== undefined) {
+						copy.owner = owner;
+					}
+					file.jobs.push(copy);
+				}
+				store.write(file);
+				return moved;
+			});
+		// Two sessions starting together would otherwise adopt the same unowned
+		// job into both stores, and both would deliver it.
+		const adopted = store.withDirectoryLock
+			? await store.withDirectoryLock(adopt)
+			: await adopt();
+		for (const job of adopted) {
+			this.logLine(
+				`adopted job ${job.id} from the legacy store at ${legacy.filePath}: ${oneLine(job.text)}`,
+			);
+		}
 	}
 
 	add(text: string, dueAt: number): Promise<Job> {
@@ -216,9 +298,19 @@ export class Scheduler {
 	}
 
 	/** A job belongs to the session that scheduled it. A job with no recorded
-	 *  owner predates ownership, and any session may deliver it. */
+	 *  owner predates ownership, and any session may deliver it. A job owned by
+	 *  another session is refused, and the refusal is said once rather than
+	 *  passed over in silence. */
 	private mine(job: Job): boolean {
-		return job.owner === undefined || job.owner === this.ownerId();
+		const owner = this.ownerId();
+		if (job.owner === undefined || job.owner === owner) return true;
+		if (!this.refused.has(job.id)) {
+			this.refused.add(job.id);
+			this.logLine(
+				`job ${job.id} belongs to session ${job.owner}, not ${owner ?? "this session"}; not delivering it.`,
+			);
+		}
+		return false;
 	}
 
 	private arm(): void {
@@ -267,4 +359,8 @@ export class Scheduler {
 		);
 		return run;
 	}
+}
+
+function message(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
 }

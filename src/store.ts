@@ -1,6 +1,7 @@
 /**
- * The schedule store: one JSON file, mode 0600, written atomically, with a
- * lock file beside it so two pi sessions cannot deliver the same job.
+ * The schedule store: one JSON file per session, mode 0600, written
+ * atomically, with a lock file beside it so two pi sessions cannot deliver
+ * the same job.
  */
 
 import { randomBytes } from "node:crypto";
@@ -31,14 +32,46 @@ export interface ScheduleFile {
 	jobs: Job[];
 }
 
+/** What a scheduler needs from a store file. */
+export interface ScheduleStore {
+	/** The file this store reads and writes, for a message about it. */
+	readonly filePath: string;
+	read(): ScheduleFile;
+	write(file: ScheduleFile): void;
+	withLock<T>(fn: () => T | Promise<T>): Promise<T>;
+	/** A lock shared by every store in this directory, and the job ids those
+	 *  stores already hold. A store with one file has no siblings, and leaves
+	 *  both out. A migration uses them to run once for the directory rather
+	 *  than once per session. */
+	withDirectoryLock?<T>(fn: () => T | Promise<T>): Promise<T>;
+	heldJobIds?(): Set<string>;
+}
+
 export const STORE_VERSION = 1;
 
-export const DEFAULT_STORE_PATH = path.join(
+/** One store file per session, so no process can read another's clock. */
+export const STORE_DIR = path.join(os.homedir(), ".pi", "agent", "schedules");
+
+/** The marker whose lock file serializes a migration across the directory. */
+const ADOPTION_MARKER = ".adoption";
+
+/** The single file every session shared before the store was split. Written
+ *  by older versions, read by this one, never written again. */
+export const LEGACY_STORE_PATH = path.join(
 	os.homedir(),
 	".pi",
 	"agent",
 	"schedules.json",
 );
+
+/** The store of one session. `encodeURIComponent` keeps an id with a slash or
+ *  a dot in it inside a single file name. */
+export function sessionStorePath(
+	sessionId: string,
+	dir: string = STORE_DIR,
+): string {
+	return path.join(dir, `${encodeURIComponent(sessionId)}.json`);
+}
 
 /** How long a fired job is kept so `schedule_list` can still show it. */
 export const FIRED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -70,11 +103,11 @@ export class StoreUnreadableError extends Error {
 	}
 }
 
-export class FileStore {
+export class FileStore implements ScheduleStore {
 	readonly filePath: string;
 	readonly lockPath: string;
 
-	constructor(filePath: string = DEFAULT_STORE_PATH) {
+	constructor(filePath: string) {
 		this.filePath = filePath;
 		this.lockPath = `${filePath}.lock`;
 	}
@@ -101,11 +134,12 @@ export class FileStore {
 
 	/** Write through a temporary file so a reader never sees a partial store. */
 	write(file: ScheduleFile): void {
+		const carried = this.carryThrough(file);
 		const dir = path.dirname(this.filePath);
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const tmp = `${this.filePath}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
 		try {
-			fs.writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, {
+			fs.writeFileSync(tmp, `${JSON.stringify(carried, null, 2)}\n`, {
 				mode: 0o600,
 			});
 			fs.renameSync(tmp, this.filePath);
@@ -121,10 +155,42 @@ export class FileStore {
 	}
 
 	/**
+	 * A caller hands over the jobs it knows about. Every field it did not build
+	 * is carried through from the copy already on disk, so a record rebuilt from
+	 * the four original keys cannot erase the owner, the delivery record, or a
+	 * field a later version adds. Dropping `owner` this way once cost a session
+	 * its clock: an older pi process rewrote the shared store, the job lost its
+	 * owner, and the next process to tick delivered it into the wrong session.
+	 */
+	private carryThrough(file: ScheduleFile): ScheduleFile {
+		let onDisk: ScheduleFile;
+		try {
+			onDisk = this.read();
+		} catch {
+			// An unreadable store has nothing to carry. The caller's record stands,
+			// and reading it was already reported where it mattered.
+			return file;
+		}
+		if (onDisk.jobs.length === 0) return file;
+		const present = new Map(onDisk.jobs.map((job) => [job.id, job]));
+		return {
+			version: file.version,
+			jobs: file.jobs.map((job) => {
+				const previous = present.get(job.id);
+				if (previous === undefined) return job;
+				return { ...previous, ...job };
+			}),
+		};
+	}
+
+	/**
 	 * Run a read-modify-write while holding a lock file that other pi
 	 * processes respect. The lock is released even when `fn` throws.
 	 */
 	async withLock<T>(fn: () => T | Promise<T>): Promise<T> {
+		// A session's own store may sit in a directory that no write has created
+		// yet, and the lock cannot be opened before it exists.
+		fs.mkdirSync(path.dirname(this.lockPath), { recursive: true, mode: 0o700 });
 		const deadline = Date.now() + LOCK_TIMEOUT_MS;
 		for (;;) {
 			let fd: number | undefined;
@@ -165,6 +231,18 @@ export class FileStore {
 	}
 }
 
+/** The fields this version reads and writes. Every other field is carried
+ *  through untouched, so a version that adds one keeps it after a rewrite. */
+const KNOWN_JOB_KEYS = new Set([
+	"id",
+	"dueAt",
+	"text",
+	"fired",
+	"owner",
+	"firedAt",
+	"deliveredBy",
+]);
+
 function normalize(filePath: string, parsed: unknown): ScheduleFile {
 	if (
 		typeof parsed !== "object" ||
@@ -176,7 +254,7 @@ function normalize(filePath: string, parsed: unknown): ScheduleFile {
 	const jobs: Job[] = [];
 	for (const entry of (parsed as { jobs: unknown[] }).jobs) {
 		if (typeof entry !== "object" || entry === null) continue;
-		const job = entry as Partial<Job>;
+		const job = entry as Record<string, unknown>;
 		if (
 			typeof job.id !== "string" ||
 			typeof job.dueAt !== "number" ||
@@ -192,6 +270,12 @@ function normalize(filePath: string, parsed: unknown): ScheduleFile {
 			text: job.text,
 			fired: job.fired,
 		};
+		// Carry through what this version does not know, so reading and writing
+		// is not the way a field added later disappears.
+		const record = entryJob as unknown as Record<string, unknown>;
+		for (const [key, value] of Object.entries(job)) {
+			if (!KNOWN_JOB_KEYS.has(key)) record[key] = value;
+		}
 		if (typeof job.owner === "string") entryJob.owner = job.owner;
 		if (typeof job.firedAt === "number" && Number.isFinite(job.firedAt)) {
 			entryJob.firedAt = job.firedAt;
@@ -202,6 +286,87 @@ function normalize(filePath: string, parsed: unknown): ScheduleFile {
 		jobs.push(entryJob);
 	}
 	return { version: STORE_VERSION, jobs };
+}
+
+/**
+ * The store of one session, under `~/.pi/agent/schedules/<session-id>.json`.
+ * pi names a session only when it starts it, so the file is bound on first
+ * use, and rebound if the session id changes.
+ *
+ * A store of its own is what keeps a process started before ownership shipped
+ * from reading, delivering and rewriting another session's clock. Such a
+ * process knows only the legacy file, which it holds to itself.
+ */
+export class SessionStore implements ScheduleStore {
+	readonly dir: string;
+	private readonly sessionId: () => string | undefined;
+	private bound: FileStore | undefined;
+	private boundFor: string | undefined;
+
+	constructor(dir: string, sessionId: () => string | undefined) {
+		this.dir = dir;
+		this.sessionId = sessionId;
+	}
+
+	get filePath(): string {
+		return this.store().filePath;
+	}
+
+	read(): ScheduleFile {
+		return this.store().read();
+	}
+
+	write(file: ScheduleFile): void {
+		this.store().write(file);
+	}
+
+	withLock<T>(fn: () => T | Promise<T>): Promise<T> {
+		return this.store().withLock(fn);
+	}
+
+	/** The per-store locks are separate, so this one is what two sessions
+	 *  starting together share. It reuses the lock protocol every version of
+	 *  this package understands, and the marker itself is never written. */
+	withDirectoryLock<T>(fn: () => T | Promise<T>): Promise<T> {
+		const guard = new FileStore(path.join(this.dir, ADOPTION_MARKER));
+		return guard.withLock(fn);
+	}
+
+	/** Every job id held by a store file beside this one, this one included. */
+	heldJobIds(): Set<string> {
+		const ids = new Set<string>();
+		let names: string[];
+		try {
+			names = fs.readdirSync(this.dir);
+		} catch {
+			return ids;
+		}
+		for (const name of names) {
+			if (!name.endsWith(".json")) continue;
+			try {
+				for (const job of new FileStore(path.join(this.dir, name)).read().jobs) {
+					ids.add(job.id);
+				}
+			} catch {
+				// A store that cannot be read reports itself to its own session.
+			}
+		}
+		return ids;
+	}
+
+	private store(): FileStore {
+		const sessionId = this.sessionId();
+		if (sessionId === undefined) {
+			throw new Error(
+				"the schedule store has no path until pi starts the session",
+			);
+		}
+		if (this.bound === undefined || this.boundFor !== sessionId) {
+			this.bound = new FileStore(sessionStorePath(sessionId, this.dir));
+			this.boundFor = sessionId;
+		}
+		return this.bound;
+	}
 }
 
 function sleep(ms: number): Promise<void> {

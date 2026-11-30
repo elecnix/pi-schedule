@@ -430,6 +430,52 @@ describe("Scheduler: a job belongs to the session that scheduled it", () => {
 	});
 });
 
+describe("Scheduler: the fired record outlives the reap", () => {
+	it("keeps the delivery record of a job that came due nine days before the start", async () => {
+		// The reap must count from the delivery, not from the due time. A job
+		// nine days late has just been delivered, so its record is the one a
+		// reader needs most.
+		const h = harness({ owner: () => "session-a" });
+		h.store.write({
+			version: 1,
+			jobs: [
+				{
+					id: "latejob1",
+					dueAt: START - 9 * 24 * 3_600_000,
+					text: "nine days late",
+					fired: false,
+					owner: "session-a",
+				},
+			],
+		});
+
+		await h.scheduler.start();
+		const jobs = h.store.read().jobs;
+		assert.equal(jobs.length, 1, "the record survives the reap");
+		assert.equal(jobs[0].fired, true);
+		assert.equal(jobs[0].firedAt, START);
+		assert.equal(jobs[0].deliveredBy, "session-a");
+	});
+
+	it("drops a fired job seven days after it was delivered", async () => {
+		const h = harness();
+		h.store.write({
+			version: 1,
+			jobs: [
+				{
+					id: "oldjob01",
+					dueAt: START - 8 * 24 * 3_600_000,
+					text: "long gone",
+					fired: true,
+					firedAt: START - 8 * 24 * 3_600_000,
+				},
+			],
+		});
+		await h.scheduler.start();
+		assert.deepEqual(h.store.read().jobs, []);
+	});
+});
+
 describe("Scheduler: two sessions over one store", () => {
 	it("delivers a shared job exactly once", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-"));

@@ -89,7 +89,7 @@ export class Scheduler {
 					for (const job of due) this.markDelivered(job, now);
 				}
 				const kept = file.jobs.filter(
-					(job) => !job.fired || job.dueAt > now - FIRED_RETENTION_MS,
+					(job) => !job.fired || this.withinRetention(job, now),
 				);
 				if (due.length > 0 || kept.length !== file.jobs.length) {
 					this.options.store.write({ version: file.version, jobs: kept });
@@ -200,6 +200,15 @@ export class Scheduler {
 		job.firedAt = now;
 		const owner = this.ownerId();
 		if (owner !== undefined) job.deliveredBy = owner;
+	}
+
+	/** How long a fired job stays in the store, counted from its delivery. A
+	 *  job that fires days late was delivered a moment ago, so its record is
+	 *  kept. Jobs fired by an older version carry no delivery time, and their
+	 *  due time is the best answer available. */
+	private withinRetention(job: Job, now: number): boolean {
+		const deliveredAt = job.firedAt ?? job.dueAt;
+		return deliveredAt > now - FIRED_RETENTION_MS;
 	}
 
 	private ownerId(): string | undefined {

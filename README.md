@@ -38,7 +38,7 @@ schedule_list()
 - 7c2d10aa  fired    2026-11-28 20:30  Take the bread out
 ```
 
-Fired jobs are kept for seven days, so a job that should have woken the session is still visible after the fact.
+Fired jobs are kept for seven days after they are delivered, not after their due time, so a job that fires days late is still visible afterwards.
 
 ### `schedule_remove`
 

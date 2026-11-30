@@ -22,6 +22,8 @@ schedule_add(text="Walk the dog", when="21:05")
 
 A delay takes seconds, minutes, hours, days or weeks, and compound delays such as `in 1h30m` are read as one span. A local time takes `HH:MM`, a 12-hour clock (`9:05pm`), `YYYY-MM-DD HH:MM`, or an ISO timestamp. A clock time that has already passed today means tomorrow. An absolute time in the past is rejected with the accepted forms.
 
+The job belongs to the session that scheduled it. Another session sharing the store does not deliver it.
+
 ### `schedule_list`
 
 List every job with its id, due time, and state.
@@ -48,7 +50,7 @@ schedule_remove(id="3f9a01bc")
 
 ## The store
 
-Jobs live in `~/.pi/agent/schedules.json`, created with mode `0600`. The file holds one object. Each job carries its id, its due time in epoch milliseconds, its text, and whether it has fired.
+Jobs live in `~/.pi/agent/schedules.json`, created with mode `0600`. The file holds one object. Each job carries its id, its due time in epoch milliseconds, its text, whether it has fired, and the session that scheduled it. A fired job also records when it was delivered and which session delivered it.
 
 ```json
 {
@@ -58,7 +60,8 @@ Jobs live in `~/.pi/agent/schedules.json`, created with mode `0600`. The file ho
       "id": "3f9a01bc",
       "dueAt": 1796117400000,
       "text": "Check the nightly build",
-      "fired": false
+      "fired": false,
+      "owner": "01a21a27-7c4f-7700-b9d6-5ed4a695d25a"
     }
   ]
 }
@@ -70,6 +73,8 @@ Writes go through a temporary file and a rename, so a reader never sees a partia
 
 When a job comes due, the extension sends a custom message through the same path the fleet's monitor extensions use: `{ deliverAs: "steer", triggerTurn: true }`. A busy session receives it at its next tool-call boundary, and an idle session starts a turn.
 
+A session started with `--print`, `--mode json` or `--mode rpc` submits its own prompt at startup, so a run started from the extension races that prompt. Those sessions get a missed job queued for the run that is already coming, with `{ deliverAs: "nextTurn" }`, instead of a run of its own.
+
 One timer is armed for the next job due, and it is re-armed after each delivery. The armed delay is capped at one minute, and every wake reads the clock again. A laptop that slept through a due time delivers the job when it wakes, however late, instead of never. The cap also stops a clock that jumped forward from waiting out the stale interval.
 
 At session start the extension loads the store and delivers every job that came due after the previous clock stopped. Those jobs arrive in one message whose heading says how many notifications were missed, with each text and its due time listed. A job is marked fired only after the message has been handed to pi, so a failed delivery stays pending and is reported by the next session.
@@ -78,9 +83,9 @@ At session start the extension loads the store and delivers every job that came 
 
 There is no cron syntax and no repeating job. Schedule the next one when the first arrives.
 
-There is no daemon. The clock runs in the pi process, and a session that has ended cannot be woken. A job that came due after the session ended is delivered when the next session starts.
+There is no daemon. The clock runs in the pi process, and a session that has ended cannot be woken. A job that came due after the session ended is delivered when that session starts again: resume it, and its pending jobs are reported. Jobs scheduled before the store recorded an owner carry no owner, so any session delivers them rather than leaving them stranded.
 
-The store is shared by every pi session on the machine, so a job scheduled in one session can be delivered in another. The first session to claim it delivers it once.
+The store is shared by every pi session on the machine, and `schedule_list` shows every job on it, but a job is delivered only to the session that scheduled it. A job whose session is never resumed stays pending, visible in the list, until it is removed.
 
 ## Development
 

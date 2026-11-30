@@ -1,6 +1,6 @@
 {
   "name": "pi-schedule",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A clock for a pi session: schedule a notification for later, and have an idle session wake to it.",
   "keywords": [
     "pi-package",

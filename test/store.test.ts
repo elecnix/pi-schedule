@@ -81,6 +81,40 @@ describe("FileStore", () => {
 		]);
 	});
 
+	it("keeps the owner and the delivery record through a rewrite", () => {
+		const { store } = tempStore();
+		const file: ScheduleFile = {
+			version: 1,
+			jobs: [
+				{
+					id: "cccc3333",
+					dueAt: 1_800_000_000_000,
+					text: "owned",
+					fired: true,
+					owner: "session-a",
+					firedAt: 1_800_000_001_000,
+					deliveredBy: "session-a",
+				},
+			],
+		};
+		store.write(file);
+		assert.deepEqual(store.read(), file);
+	});
+
+	it("drops an owner that is not a string", () => {
+		const { file, store } = tempStore();
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				version: 1,
+				jobs: [{ id: "dddd4444", dueAt: 1, text: "bad owner", fired: false, owner: 42 }],
+			}),
+		);
+		assert.deepEqual(store.read().jobs, [
+			{ id: "dddd4444", dueAt: 1, text: "bad owner", fired: false },
+		]);
+	});
+
 	it("serializes two writers and releases the lock on a throw", async () => {
 		const { store } = tempStore();
 		const events: string[] = [];

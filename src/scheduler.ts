@@ -44,6 +44,9 @@ export interface SchedulerOptions {
 	clock: Clock;
 	notifier: Notifier;
 	armMs?: number;
+	/** The session these jobs belong to. Read on every operation because the
+	 *  session id is only known once pi has started the session. */
+	owner?: () => string | undefined;
 }
 
 function byDueThenOrder(a: Job, b: Job): number {
@@ -77,13 +80,13 @@ export class Scheduler {
 				const file = this.options.store.read();
 				const now = this.options.clock.now();
 				const due = file.jobs
-					.filter((job) => !job.fired && job.dueAt <= now)
+					.filter((job) => !job.fired && job.dueAt <= now && this.mine(job))
 					.sort(byDueThenOrder);
 				if (due.length > 0) {
 					// Deliver before marking: a throw leaves every job pending, so
 					// the next session reports them instead of losing them.
 					this.options.notifier.missed(due);
-					for (const job of due) job.fired = true;
+					for (const job of due) this.markDelivered(job, now);
 				}
 				const kept = file.jobs.filter(
 					(job) => !job.fired || job.dueAt > now - FIRED_RETENTION_MS,
@@ -117,6 +120,8 @@ export class Scheduler {
 				text: trimmed,
 				fired: false,
 			};
+			const owner = this.ownerId();
+			if (owner !== undefined) job.owner = owner;
 			await this.options.store.withLock(() => {
 				const file = this.options.store.read();
 				file.jobs.push(job);
@@ -171,7 +176,8 @@ export class Scheduler {
 					(candidate) =>
 						!candidate.fired &&
 						candidate.dueAt <= now &&
-						!this.undeliverable.has(candidate.id),
+						!this.undeliverable.has(candidate.id) &&
+						this.mine(candidate),
 				)
 				.sort(byDueThenOrder)[0];
 			if (!job) return false;
@@ -183,10 +189,27 @@ export class Scheduler {
 				this.undeliverable.add(job.id);
 				return false;
 			}
-			job.fired = true;
+			this.markDelivered(job, now);
 			this.options.store.write(file);
 			return true;
 		});
+	}
+
+	private markDelivered(job: Job, now: number): void {
+		job.fired = true;
+		job.firedAt = now;
+		const owner = this.ownerId();
+		if (owner !== undefined) job.deliveredBy = owner;
+	}
+
+	private ownerId(): string | undefined {
+		return this.options.owner?.();
+	}
+
+	/** A job belongs to the session that scheduled it. A job with no recorded
+	 *  owner predates ownership, and any session may deliver it. */
+	private mine(job: Job): boolean {
+		return job.owner === undefined || job.owner === this.ownerId();
 	}
 
 	private arm(): void {
@@ -198,7 +221,10 @@ export class Scheduler {
 			next = this.options.store
 				.read()
 				.jobs.filter(
-					(job) => !job.fired && !this.undeliverable.has(job.id),
+					(job) =>
+						!job.fired &&
+						!this.undeliverable.has(job.id) &&
+						this.mine(job),
 				)
 				.sort(byDueThenOrder)[0];
 		} catch {

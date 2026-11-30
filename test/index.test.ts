@@ -32,18 +32,26 @@ interface FakePi {
 	pi: ExtensionAPI;
 	tools: Map<string, { name: string; execute: (...args: unknown[]) => Promise<unknown> }>;
 	sent: Sent[];
-	emit(event: "session_start" | "session_shutdown"): Promise<void>;
+	emit(event: "session_start" | "session_shutdown", ctx?: unknown): Promise<void>;
+}
+
+/** The context pi hands a session_start handler. */
+function sessionContext(mode = "tui", sessionId = "session-1") {
+	return {
+		mode,
+		sessionManager: { getSessionId: () => sessionId },
+	};
 }
 
 function fakePi(): FakePi {
 	const tools = new Map();
-	const handlers = new Map<string, Array<() => unknown>>();
+	const handlers = new Map<string, Array<(event: unknown, ctx?: unknown) => unknown>>();
 	const sent: Sent[] = [];
 	const pi = {
 		registerTool(tool: { name: string }) {
 			tools.set(tool.name, tool);
 		},
-		on(event: string, handler: () => unknown) {
+		on(event: string, handler: (event: unknown, ctx?: unknown) => unknown) {
 			const list = handlers.get(event) ?? [];
 			list.push(handler);
 			handlers.set(event, list);
@@ -57,8 +65,10 @@ function fakePi(): FakePi {
 		pi,
 		tools,
 		sent,
-		async emit(event) {
-			for (const handler of handlers.get(event) ?? []) await handler();
+		async emit(event, ctx = sessionContext()) {
+			for (const handler of handlers.get(event) ?? []) {
+				await handler({ type: event }, ctx);
+			}
 		},
 	};
 }
@@ -180,6 +190,52 @@ describe("extension wiring", () => {
 			(await remove.execute("c4", { id: "missing" })).content[0].text,
 			/No scheduled job/,
 		);
+	});
+
+	it("scopes a new job to the session that scheduled it", async () => {
+		const s = setup();
+		await s.emit("session_start", sessionContext("tui", "session-7"));
+		const add = s.tools.get("schedule_add") as {
+			execute: (id: string, params: { text: string; when: string }) => Promise<unknown>;
+		};
+		await add.execute("call-1", { text: "mine", when: "in 5m" });
+		assert.equal(new FileStore(s.file).read().jobs[0].owner, "session-7");
+	});
+
+	it("reports another session's job to nobody but its owner", async () => {
+		const s = setup();
+		new FileStore(s.file).write({
+			version: 1,
+			jobs: [
+				{
+					id: "ffff6666",
+					dueAt: START - 60_000,
+					text: "someone else's job",
+					fired: false,
+					owner: "session-other",
+				},
+			],
+		});
+		await s.emit("session_start", sessionContext("tui", "session-1"));
+		assert.deepEqual(s.sent, []);
+		assert.equal(new FileStore(s.file).read().jobs[0].fired, false);
+	});
+
+	it("queues a missed job for the next turn outside the TUI", async () => {
+		// A print, json or rpc session submits its own prompt at startup, so an
+		// extension that starts a run there races it and the job is lost. Queue
+		// the notice for the run that is already coming instead.
+		const s = setup();
+		new FileStore(s.file).write({
+			version: 1,
+			jobs: [job("eeee5555", START - 3_600_000, "check the build")],
+		});
+		await s.emit("session_start", sessionContext("print", "session-9"));
+		assert.equal(s.sent.length, 1);
+		assert.match(String(s.sent[0].message.content), /Missed/);
+		assert.match(String(s.sent[0].message.content), /check the build/);
+		assert.deepEqual(s.sent[0].options, { deliverAs: "nextTurn" });
+		assert.equal(new FileStore(s.file).read().jobs[0].fired, true);
 	});
 
 	it("stops arming when the session shuts down", async () => {

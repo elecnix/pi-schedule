@@ -29,6 +29,7 @@ function harness(
 		file?: string;
 		deliver?: (job: Job) => void;
 		armMs?: number;
+		owner?: () => string | undefined;
 	} = {},
 ): Harness {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-"));
@@ -40,6 +41,7 @@ function harness(
 		store,
 		clock,
 		armMs: options.armMs,
+		owner: options.owner,
 		notifier: {
 			fire(job) {
 				if (options.deliver) {
@@ -245,6 +247,186 @@ describe("Scheduler: jobs missed while the process was down", () => {
 			missed[0].map((job) => job.text),
 			["undeliverable"],
 		);
+	});
+});
+
+describe("Scheduler: a job belongs to the session that scheduled it", () => {
+	interface Pair {
+		clock: FakeClock;
+		a: Scheduler;
+		b: Scheduler;
+		aFired: Job[];
+		bFired: Job[];
+	}
+
+	function pair(file: string, start: number): Pair {
+		const clock = new FakeClock(start);
+		const aFired: Job[] = [];
+		const bFired: Job[] = [];
+		const a = new Scheduler({
+			store: new FileStore(file),
+			clock,
+			owner: () => "session-a",
+			notifier: {
+				fire: (job) => aFired.push(job),
+				missed: (jobs) => aFired.push(...jobs),
+			},
+		});
+		const b = new Scheduler({
+			store: new FileStore(file),
+			clock,
+			owner: () => "session-b",
+			notifier: {
+				fire: (job) => bFired.push(job),
+				missed: (jobs) => bFired.push(...jobs),
+			},
+		});
+		return { clock, a, b, aFired, bFired };
+	}
+
+	function sharedFile(): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-schedule-"));
+		return path.join(dir, "schedules.json");
+	}
+
+	it("delivers each job in the session that scheduled it, not the first to tick", async () => {
+		const p = pair(sharedFile(), START);
+		await p.a.start();
+		await p.b.start();
+		// A's timer reaches B's due time first. Before the fix it delivered
+		// B's job into A's session.
+		await p.a.add("job owned by A", p.clock.now() + 63_000);
+		await p.b.add("job owned by B", p.clock.now() + 66_000);
+
+		await p.clock.advance(66_000);
+		assert.deepEqual(
+			p.aFired.map((job) => job.text),
+			["job owned by A"],
+		);
+		assert.deepEqual(
+			p.bFired.map((job) => job.text),
+			["job owned by B"],
+		);
+	});
+
+	it("reports a missed job only to the session that scheduled it", async () => {
+		const file = sharedFile();
+		const store = new FileStore(file);
+		store.write({
+			version: 1,
+			jobs: [
+				{
+					id: "aaaa1111",
+					dueAt: START - 60_000,
+					text: "A's overdue job",
+					fired: false,
+					owner: "session-a",
+				},
+			],
+		});
+
+		const bFired: Job[] = [];
+		const stranger = new Scheduler({
+			store: new FileStore(file),
+			clock: new FakeClock(START),
+			owner: () => "session-b",
+			notifier: { fire: (j) => bFired.push(j), missed: (js) => bFired.push(...js) },
+		});
+		const reportedToStranger = await stranger.start();
+		assert.deepEqual(bFired, [], "another session must not report it");
+		assert.deepEqual(reportedToStranger, []);
+		assert.equal(
+			store.read().jobs[0].fired,
+			false,
+			"it stays pending for its owner",
+		);
+
+		const ownerFired: Job[] = [];
+		const owner = new Scheduler({
+			store: new FileStore(file),
+			clock: new FakeClock(START + 5_000),
+			owner: () => "session-a",
+			notifier: { fire: (j) => ownerFired.push(j), missed: (js) => ownerFired.push(...js) },
+		});
+		await owner.start();
+		assert.deepEqual(
+			ownerFired.map((job) => job.text),
+			["A's overdue job"],
+		);
+		assert.equal(store.read().jobs[0].fired, true);
+	});
+
+	it("still delivers a job that records no owner", async () => {
+		// Jobs written by an older version carry no owner, so any session may
+		// deliver them rather than strand them.
+		const file = sharedFile();
+		new FileStore(file).write({
+			version: 1,
+			jobs: [
+				{ id: "bbbb2222", dueAt: START - 60_000, text: "legacy job", fired: false },
+			],
+		});
+		const fired: Job[] = [];
+		const any = new Scheduler({
+			store: new FileStore(file),
+			clock: new FakeClock(START),
+			owner: () => "session-z",
+			notifier: { fire: (j) => fired.push(j), missed: (js) => fired.push(...js) },
+		});
+		await any.start();
+		assert.deepEqual(
+			fired.map((job) => job.text),
+			["legacy job"],
+		);
+	});
+
+	it("picks its own pending job up again after a restart", async () => {
+		const file = sharedFile();
+		const clock = new FakeClock(START);
+		const first = new Scheduler({
+			store: new FileStore(file),
+			clock,
+			owner: () => "session-a",
+			notifier: { fire: () => {}, missed: () => {} },
+		});
+		await first.start();
+		await first.add("survive the restart", clock.now() + 5 * 3_600_000);
+		first.stop();
+
+		const fired: Job[] = [];
+		const resumedClock = new FakeClock(clock.now() + 60_000);
+		const resumed = new Scheduler({
+			store: new FileStore(file),
+			clock: resumedClock,
+			owner: () => "session-a",
+			notifier: { fire: (j) => fired.push(j), missed: (js) => fired.push(...js) },
+		});
+		await resumed.start();
+		await resumedClock.advance(5 * 3_600_000);
+		assert.deepEqual(
+			fired.map((job) => job.text),
+			["survive the restart"],
+		);
+	});
+
+	it("records when and by which session a job was delivered", async () => {
+		const file = sharedFile();
+		const clock = new FakeClock(START);
+		const scheduler = new Scheduler({
+			store: new FileStore(file),
+			clock,
+			owner: () => "session-a",
+			notifier: { fire: () => {}, missed: () => {} },
+		});
+		await scheduler.start();
+		await scheduler.add("note the delivery", clock.now() + 1_000);
+		await clock.advance(1_500);
+
+		const [job] = new FileStore(file).read().jobs;
+		assert.equal(job.fired, true);
+		assert.equal(job.owner, "session-a");
+		assert.equal(job.firedAt, START + 1_000);
+		assert.equal(job.deliveredBy, "session-a");
 	});
 });
 

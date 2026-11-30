@@ -35,6 +35,15 @@ export const CUSTOM_TYPE = "schedule-notification";
 /** The fleet's delivery path: queue at the next boundary and wake an idle session. */
 const DELIVER_STEER = { deliverAs: "steer", triggerTurn: true } as const;
 
+/**
+ * Outside the TUI the session is already submitting its own prompt when it
+ * starts: a print, json or rpc session drives its own turns. Starting a run at
+ * session_start races that prompt and the run it was meant to start throws
+ * "Agent is already processing". Queue the missed jobs for the run that is
+ * already coming instead.
+ */
+const DELIVER_NEXT_TURN = { deliverAs: "nextTurn" } as const;
+
 const ScheduleAddParams = Type.Object({
 	text: Type.String({
 		description: "What the session should be told when the job comes due.",
@@ -75,6 +84,12 @@ export function applySchedule(
 		);
 	const clock = options.clock ?? systemClock;
 
+	/** The session this process carries, known once pi starts the session. */
+	let sessionId: string | undefined;
+	/** How a missed job is handed to pi, which depends on that session's mode. */
+	let missedDelivery: typeof DELIVER_STEER | typeof DELIVER_NEXT_TURN =
+		DELIVER_STEER;
+
 	const notifier: Notifier = {
 		fire(job) {
 			pi.sendMessage(
@@ -109,7 +124,7 @@ export function applySchedule(
 						})),
 					},
 				},
-				DELIVER_STEER,
+				missedDelivery,
 			);
 		},
 	};
@@ -119,9 +134,15 @@ export function applySchedule(
 		clock,
 		notifier,
 		armMs: options.armMs,
+		owner: () => sessionId,
 	});
 
-	pi.on("session_start", async () => {
+	pi.on("session_start", async (_event, ctx) => {
+		sessionId = ctx?.sessionManager?.getSessionId();
+		missedDelivery =
+			ctx?.mode === undefined || ctx.mode === "tui"
+				? DELIVER_STEER
+				: DELIVER_NEXT_TURN;
 		try {
 			await scheduler.start();
 		} catch (err) {
@@ -153,7 +174,7 @@ export function applySchedule(
 		name: "schedule_add",
 		label: "Schedule",
 		description:
-			"Schedule a notification for this session. Give a delay such as `in 30m` or `in 1h30m`, or a local time such as `21:05` or `2026-12-01 09:30`. When the job comes due the session is woken with a message, even after it has gone idle. A job that came due while no session was running is reported at the next session start.",
+			"Schedule a notification for this session. Give a delay such as `in 30m` or `in 1h30m`, or a local time such as `21:05` or `2026-12-01 09:30`. When the job comes due the session is woken with a message, even after it has gone idle. The job belongs to this session and no other session delivers it. A job that came due while no session was running is reported at the next session start of the session that scheduled it.",
 		promptSnippet: "Schedule a notification for later in this session",
 		promptGuidelines: [
 			"Use schedule_add when the user asks to be reminded later, or when something must be checked again after the current turn.",

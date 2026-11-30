@@ -17,6 +17,13 @@ export interface Job {
 	text: string;
 	/** True once the job has been delivered and must not fire again. */
 	fired: boolean;
+	/** The session that scheduled the job. A job with no owner was written
+	 *  by an older version, and any session may deliver it. */
+	owner?: string;
+	/** When the job was delivered, in epoch milliseconds. */
+	firedAt?: number;
+	/** The session that delivered it. */
+	deliveredBy?: string;
 }
 
 export interface ScheduleFile {
@@ -179,7 +186,20 @@ function normalize(filePath: string, parsed: unknown): ScheduleFile {
 		) {
 			continue;
 		}
-		jobs.push({ id: job.id, dueAt: job.dueAt, text: job.text, fired: job.fired });
+		const entryJob: Job = {
+			id: job.id,
+			dueAt: job.dueAt,
+			text: job.text,
+			fired: job.fired,
+		};
+		if (typeof job.owner === "string") entryJob.owner = job.owner;
+		if (typeof job.firedAt === "number" && Number.isFinite(job.firedAt)) {
+			entryJob.firedAt = job.firedAt;
+		}
+		if (typeof job.deliveredBy === "string") {
+			entryJob.deliveredBy = job.deliveredBy;
+		}
+		jobs.push(entryJob);
 	}
 	return { version: STORE_VERSION, jobs };
 }
